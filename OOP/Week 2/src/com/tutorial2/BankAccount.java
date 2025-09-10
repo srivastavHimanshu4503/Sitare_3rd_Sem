@@ -49,11 +49,14 @@ public class BankAccount {
 			case 3:
 				user.checkBalance();
 				break;
+			default:
+				System.out.println("Invalid input");
 			}
 			System.out.print("Enter operation:\n1. Deposit\n2. Withdraw\n3.Check Balance\n4.Exit\n");
 			option = sc.nextInt();
 		}
 		System.out.print("Program exits");	
+		sc.close();
 	}
 
 }

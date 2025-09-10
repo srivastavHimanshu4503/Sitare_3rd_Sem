@@ -31,6 +31,7 @@ public class Fibonacci {
 		Scanner sc = new Scanner(System.in);
 		int n = sc.nextInt();
 		fb.printSeries(n);
+		sc.close();
 	}
 
 }
