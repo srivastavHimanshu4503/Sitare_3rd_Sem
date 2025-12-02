@@ -1,3 +1,752 @@
-Hello guys, this is a testing file which is used for learning IO operation in java. 
-This file is called testingInputFile.
-This is the third line of the file.
+Nice, this is a *perfect* hackathon-style problem. Let’s turn it into something you can actually build, **plus** I’ll give you copy-pasteable prompts you can feed into Google AI Code Editor / Anti-Gravity to generate chunks of the code.
+
+I’ll break it into:
+
+1. **Opinionated stack & folder structure**
+2. **DB schema + verification logic**
+3. **Backend core (FastAPI) – with code skeletons**
+4. **Frontend core (React) – with code skeletons**
+5. **How to wire OCR + QR + hashing**
+6. **“Prompt pack” for Google AI Code Editor (ready to paste)**
+7. **Minimal hackathon MVP checklist**
+
+---
+
+## 1. Opinionated tech stack (hackathon-friendly)
+
+You want: fast to build, easy to demo, easy for AI to help with.
+
+**I’d recommend:**
+
+* **Backend:** Python **FastAPI**
+* **DB:** SQLite for hackathon (can later switch to Postgres)
+* **ORM:** SQLAlchemy
+* **Frontend:** React + Vite (or Next.js if you’re comfortable)
+* **OCR:** Google Cloud Vision `DOCUMENT_TEXT_DETECTION`
+* **QR decode:** `pyzbar` (Python) or a JS lib in frontend (for webcam-based QR)
+* **Hashing:** Python `hashlib.sha256`
+
+Repo layout:
+
+```text
+cert-verify/
+  backend/
+    app/
+      main.py
+      config.py
+      models.py
+      schemas.py
+      database.py
+      routes/
+        verify.py
+        institution.py
+        admin.py
+      services/
+        ocr_service.py
+        verification_engine.py
+        hashing.py
+      tests/
+  frontend/
+    src/
+      api/
+      pages/
+        VerifierPage.jsx
+        InstitutionUploadPage.jsx
+        AdminDashboard.jsx
+      components/
+        UploadBox.jsx
+        ResultCard.jsx
+    index.html
+```
+
+You can ask Google AI to generate each of these files using targeted prompts (I’ll give them later).
+
+---
+
+## 2. DB schema (minimal but realistic)
+
+Core entities:
+
+* `institutions`
+* `students`
+* `certificates`
+* `certificate_subjects`
+* `verification_logs`
+* `certificate_registry` (for hashes)
+
+### Example schema (simplified)
+
+```sql
+institutions(
+  id INTEGER PK,
+  name TEXT,
+  code TEXT UNIQUE,
+  contact_email TEXT
+);
+
+students(
+  id INTEGER PK,
+  roll_no TEXT,
+  registration_no TEXT,
+  name TEXT,
+  date_of_birth DATE
+);
+
+certificates(
+  id INTEGER PK,
+  certificate_id TEXT UNIQUE,
+  student_id INTEGER FK -> students.id,
+  institution_id INTEGER FK -> institutions.id,
+  course TEXT,
+  year INTEGER,
+  semester INTEGER,
+  total_marks INTEGER,
+  result TEXT,
+  issue_date DATE,
+  is_legacy BOOLEAN DEFAULT 1
+);
+
+certificate_subjects(
+  id INTEGER PK,
+  certificate_id INTEGER FK -> certificates.id,
+  subject_code TEXT,
+  subject_name TEXT,
+  marks_obtained INTEGER,
+  max_marks INTEGER
+);
+
+certificate_registry(
+  id INTEGER PK,
+  certificate_id INTEGER FK -> certificates.id,
+  hash TEXT,
+  anchored_at DATETIME
+);
+
+verification_logs(
+  id INTEGER PK,
+  certificate_id INTEGER NULL,
+  request_payload JSON,
+  status TEXT,
+  reasons JSON,
+  created_at DATETIME
+);
+```
+
+In FastAPI, you’ll represent these with SQLAlchemy models.
+
+---
+
+## 3. Backend core – FastAPI skeleton
+
+### 3.1. Basic FastAPI app and DB connection
+
+`backend/app/main.py`
+
+```python
+from fastapi import FastAPI
+from .database import Base, engine
+from .routes import verify, institution, admin
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="Jharkhand Certificate Verification API")
+
+app.include_router(verify.router, prefix="/api", tags=["verify"])
+app.include_router(institution.router, prefix="/api/institution", tags=["institution"])
+app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
+```
+
+`backend/app/database.py`
+
+```python
+from sqlalchemy import create_engine
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker
+
+SQLALCHEMY_DATABASE_URL = "sqlite:///./cert_verify.db"
+
+engine = create_engine(
+    SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}
+)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+Base = declarative_base()
+
+# Dependency
+def get_db():
+    from fastapi import Depends
+    from typing import Generator
+
+    def _get_db() -> Generator:
+        db = SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+    return Depends(_get_db)
+```
+
+> You’ll ask Google AI to flesh out `models.py` based on the schema above.
+
+---
+
+### 3.2. Verification request/response schema
+
+`backend/app/schemas.py` – Pydantic models:
+
+```python
+from typing import List, Optional
+from pydantic import BaseModel
+
+class CertificateField(BaseModel):
+    name: str
+    roll_no: str
+    registration_no: Optional[str] = None
+    course: str
+    year: int
+    semester: Optional[int] = None
+    certificate_id: Optional[str] = None
+
+class SubjectMark(BaseModel):
+    subject_code: str
+    subject_name: str
+    marks_obtained: int
+    max_marks: int
+
+class VerificationRequest(BaseModel):
+    certificate_fields: CertificateField
+    subjects: List[SubjectMark]
+    printed_total: Optional[int] = None
+    printed_result: Optional[str] = None
+    source: str = "UPLOAD"  # or "QR"
+
+class VerificationResult(BaseModel):
+    status: str  # VERIFIED | NOT_FOUND | SUSPICIOUS | INVALID
+    reasons: List[str]
+    matched_record_id: Optional[int] = None
+    diff: dict
+```
+
+For file uploads, you’ll use FastAPI `UploadFile` directly on the endpoint.
+
+---
+
+### 3.3. `/verify` endpoint
+
+`backend/app/routes/verify.py`
+
+```python
+from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import Depends
+from sqlalchemy.orm import Session
+from ..database import get_db
+from ..schemas import VerificationResult
+from ..services import ocr_service, verification_engine
+
+router = APIRouter()
+
+@router.post("/verify/file", response_model=VerificationResult)
+async def verify_certificate_file(
+    file: UploadFile = File(...),
+    db: Session = get_db()
+):
+    if file.content_type not in ["application/pdf", "image/jpeg", "image/png"]:
+        raise HTTPException(status_code=400, detail="Unsupported file type")
+
+    # 1. OCR + parsing
+    parsed = await ocr_service.extract_fields_from_file(file)
+
+    # parsed should contain:
+    # {
+    #   "certificate_fields": {...},
+    #   "subjects": [...],
+    #   "printed_total": ...,
+    #   "printed_result": ...
+    # }
+
+    # 2. Verification logic
+    result = verification_engine.verify_against_db(parsed, db)
+
+    # 3. Log (optional: log inside verification_engine)
+    return result
+```
+
+---
+
+### 3.4. OCR service stub
+
+`backend/app/services/ocr_service.py`
+
+```python
+import io
+from typing import Dict, Any
+from fastapi import UploadFile
+from google.cloud import vision
+
+client = vision.ImageAnnotatorClient()
+
+async def extract_fields_from_file(file: UploadFile) -> Dict[str, Any]:
+    # read bytes
+    content = await file.read()
+
+    image = vision.Image(content=content)
+    response = client.document_text_detection(image=image)
+
+    if response.error.message:
+        raise RuntimeError(response.error.message)
+
+    full_text = response.full_text_annotation.text
+
+    # TODO: Implement real parsing; for hackathon you can
+    # assume one template and use regex / string search.
+
+    parsed = parse_text_to_structured_fields(full_text)
+    return parsed
+
+def parse_text_to_structured_fields(text: str) -> Dict[str, Any]:
+    # TODO: very simple parsing rules
+    # Example: extract "Name", "Roll No", etc. using regex
+    import re
+
+    def find(pattern, default=""):
+        m = re.search(pattern, text, re.IGNORECASE)
+        return m.group(1).strip() if m else default
+
+    name = find(r"Name\s*:\s*(.+)")
+    roll_no = find(r"Roll\s*No\.?\s*:\s*(\S+)")
+    reg_no = find(r"Reg(istration)?\s*No\.?\s*:\s*(\S+)")
+    course = find(r"Course\s*:\s*(.+)")
+    year = int(find(r"Year\s*:\s*(\d{4})", "0") or 0)
+
+    # For subjects + marks, you can hardcode few lines or skip for MVP
+    subjects = []
+
+    return {
+        "certificate_fields": {
+            "name": name,
+            "roll_no": roll_no,
+            "registration_no": reg_no,
+            "course": course,
+            "year": year,
+            "semester": None,
+            "certificate_id": find(r"Certificate\s*No\.?\s*:\s*(\S+)")
+        },
+        "subjects": subjects,
+        "printed_total": None,
+        "printed_result": None
+    }
+```
+
+You can gradually improve this parsing with AI help during the hackathon.
+
+---
+
+### 3.5. Verification engine logic
+
+`backend/app/services/verification_engine.py`
+
+```python
+from typing import Dict, Any, List
+from sqlalchemy.orm import Session
+from .. import models
+from .hashing import compute_certificate_hash
+from ..schemas import VerificationResult, CertificateField, SubjectMark
+
+def verify_against_db(parsed: Dict[str, Any], db: Session) -> VerificationResult:
+    fields = CertificateField(**parsed["certificate_fields"])
+    subjects = [SubjectMark(**s) for s in parsed.get("subjects", [])]
+
+    reasons: List[str] = []
+    status = "VERIFIED"
+    diff = {}
+
+    cert = (
+        db.query(models.Certificate)
+        .join(models.Student)
+        .filter(
+            models.Certificate.certificate_id == fields.certificate_id,
+            models.Student.roll_no == fields.roll_no,
+        )
+        .first()
+    )
+
+    if not cert:
+        status = "NOT_FOUND"
+        reasons.append("certificate_id_not_found")
+        return VerificationResult(
+            status=status, reasons=reasons, matched_record_id=None, diff={}
+        )
+
+    # Check core fields
+    if cert.year != fields.year:
+        status = "SUSPICIOUS"
+        reasons.append("year_mismatch")
+        diff["year"] = {"db": cert.year, "doc": fields.year}
+
+    if cert.course.lower().strip() != fields.course.lower().strip():
+        status = "SUSPICIOUS"
+        reasons.append("course_mismatch")
+        diff["course"] = {"db": cert.course, "doc": fields.course}
+
+    # Consistency rules: total marks, etc. (if you have subjects)
+    if parsed.get("printed_total") and cert.total_marks is not None:
+        if cert.total_marks != parsed["printed_total"]:
+            status = "SUSPICIOUS"
+            reasons.append("marks_total_mismatch")
+            diff["total_marks"] = {
+                "db": cert.total_marks,
+                "doc": parsed["printed_total"],
+            }
+
+    # Crypto/hash check for new certificates
+    registry = (
+        db.query(models.CertificateRegistry)
+        .filter(models.CertificateRegistry.certificate_id == cert.id)
+        .first()
+    )
+
+    if registry:
+        recomputed_hash = compute_certificate_hash(cert, db)
+        if recomputed_hash != registry.hash:
+            status = "INVALID"
+            reasons.append("hash_mismatch_tampered")
+        else:
+            reasons.append("hash_verified")
+
+    else:
+        # Legacy or unanchored
+        reasons.append("no_hash_legacy_or_unanchored")
+
+    return VerificationResult(
+        status=status,
+        reasons=reasons,
+        matched_record_id=cert.id,
+        diff=diff,
+    )
+```
+
+---
+
+### 3.6. Hashing service
+
+`backend/app/services/hashing.py`
+
+```python
+import hashlib
+from sqlalchemy.orm import Session
+from .. import models
+
+def compute_certificate_hash(cert: models.Certificate, db: Session) -> str:
+    student = cert.student
+    data = (
+        f"{cert.id}|{cert.certificate_id}|{student.roll_no}|"
+        f"{student.name}|{cert.course}|{cert.year}|{cert.total_marks}|{cert.issue_date}"
+    )
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+```
+
+---
+
+## 4. Frontend core – Verifier UI
+
+Minimal React flow:
+
+* Page with:
+
+  * File upload for PDF/image
+  * “Verify” button
+  * Show status + reasons + extracted fields
+
+Example `VerifierPage.jsx`:
+
+```jsx
+import { useState } from "react";
+import axios from "axios";
+
+export default function VerifierPage() {
+  const [file, setFile] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState("");
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!file) return;
+
+    setLoading(true);
+    setError("");
+    setResult(null);
+
+    const formData = new FormData();
+    formData.append("file", file);
+
+    try {
+      const res = await axios.post("/api/verify/file", formData, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+      setResult(res.data);
+    } catch (err) {
+      setError(err.response?.data?.detail || "Verification failed");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const statusColor = {
+    VERIFIED: "green",
+    NOT_FOUND: "red",
+    SUSPICIOUS: "orange",
+    INVALID: "red",
+  };
+
+  return (
+    <div style={{ maxWidth: 600, margin: "0 auto", padding: 24 }}>
+      <h1>Jharkhand Certificate Verifier</h1>
+      <form onSubmit={handleSubmit}>
+        <input
+          type="file"
+          accept=".pdf,image/*"
+          onChange={(e) => setFile(e.target.files[0])}
+        />
+        <button type="submit" disabled={loading || !file}>
+          {loading ? "Verifying..." : "Verify Certificate"}
+        </button>
+      </form>
+
+      {error && <p style={{ color: "red" }}>{error}</p>}
+
+      {result && (
+        <div style={{ marginTop: 24 }}>
+          <h2>
+            Status:{" "}
+            <span style={{ color: statusColor[result.status] }}>
+              {result.status}
+            </span>
+          </h2>
+          <h3>Reasons:</h3>
+          <ul>
+            {result.reasons.map((r) => (
+              <li key={r}>{r}</li>
+            ))}
+          </ul>
+          {Object.keys(result.diff).length > 0 && (
+            <>
+              <h3>Mismatched fields:</h3>
+              <pre>{JSON.stringify(result.diff, null, 2)}</pre>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+This is enough for judges to “feel” the product.
+
+---
+
+## 5. Where OCR, QR, legacy/new logic fits
+
+* **OCR** → `ocr_service.extract_fields_from_file()` (Google Vision + regex).
+* **QR**:
+
+  * Option A (fast): embed QR as plain text ID; parse it as part of OCR (“QR: CERT12345”).
+  * Option B: use `pyzbar` on the image before sending to OCR.
+* **Legacy vs new**:
+
+  * Legacy certificates: `is_legacy = true` and **no entry in `certificate_registry`**.
+  * New certificates: `is_legacy = false` and **entry in `certificate_registry`** with hash.
+  * In verification:
+
+    * If registry hash exists → run hash check.
+    * Else → treat as legacy → rely on DB match + rules.
+
+---
+
+## 6. “Prompt pack” for Google AI Code Editor / Anti-Gravity
+
+Here are prompts you can literally copy-paste, one by one.
+
+### 6.1. Master context prompt (use once at the top of your session)
+
+> You are a senior full-stack engineer helping me build a hackathon MVP for a “Jharkhand university certificate verification” platform.
+> Stack:
+>
+> * Backend: Python FastAPI, SQLAlchemy ORM, SQLite DB for now
+> * Frontend: React (Vite)
+> * OCR: Google Cloud Vision `DOCUMENT_TEXT_DETECTION`
+> * Crypto: SHA256 hash per certificate stored in a `certificate_registry` table.
+>
+> I need clean, production-like but hackathon-scoped code: small, focused files; clear functions; simple error handling; and meaningful comments.
+>
+> I will give you specific files to generate or extend. Always respond with complete code for that file only, and assume the folder structure:
+> `backend/app/{main.py, database.py, models.py, schemas.py, routes/, services/}`
+> `frontend/src/{pages/, components/, api/}`.
+>
+> When you define database models, please use SQLAlchemy ORM classes and create relationships where sensible (e.g., `Certificate` -> `Student`). Use type hints everywhere.
+
+---
+
+### 6.2. Prompt to generate models
+
+> File: `backend/app/models.py`
+>
+> Generate SQLAlchemy models for these tables: `Institution`, `Student`, `Certificate`, `CertificateSubject`, `CertificateRegistry`, `VerificationLog`.
+>
+> Use the following logical schema:
+>
+> * Institution: `id`, `name`, `code`, `contact_email`
+> * Student: `id`, `roll_no`, `registration_no`, `name`, `date_of_birth`
+> * Certificate: `id`, `certificate_id`, `student_id`, `institution_id`, `course`, `year`, `semester`, `total_marks`, `result`, `issue_date`, `is_legacy`
+> * CertificateSubject: `id`, `certificate_id`, `subject_code`, `subject_name`, `marks_obtained`, `max_marks`
+> * CertificateRegistry: `id`, `certificate_id`, `hash`, `anchored_at`
+> * VerificationLog: `id`, `certificate_id`, `request_payload`, `status`, `reasons`, `created_at`
+>
+> Use relationships:
+>
+> * `Institution.certificates`
+> * `Student.certificates`
+> * `Certificate.student`, `Certificate.institution`, `Certificate.subjects`, `Certificate.registry_entries`, `Certificate.verification_logs`
+>
+> Use SQLAlchemy `Base` from `database.py`. Use reasonable column types and include `__repr__` for debugging.
+
+---
+
+### 6.3. Prompt to generate `/institution/upload-records`
+
+> File: `backend/app/routes/institution.py`
+>
+> Create a FastAPI router with:
+>
+> * `POST /institution/upload-records` which accepts a CSV file upload (`UploadFile`) containing columns: `certificate_id, roll_no, student_name, course, year, semester, total_marks, result, issue_date`.
+>
+> For each row:
+>
+> 1. Create or fetch `Student` using `roll_no` and `student_name`.
+> 2. Create `Certificate` and mark `is_legacy = False`.
+> 3. Compute a SHA256 hash using a helper `compute_certificate_hash(cert, db)` from `services/hashing.py`.
+> 4. Insert a `CertificateRegistry` entry with that hash.
+>
+> Return a JSON summary: how many rows processed, how many inserted, how many skipped.
+>
+> Use DB dependency `get_db` from `database.py`. Handle basic CSV parsing and errors gracefully.
+
+---
+
+### 6.4. Prompt to improve OCR parsing
+
+> File: `backend/app/services/ocr_service.py`
+>
+> I already have a basic `extract_fields_from_file` using Google Vision.
+> Rewrite `parse_text_to_structured_fields(text: str)` to robustly handle a standard Jharkhand university marksheet layout with these lines:
+>
+> * `Name: ...`
+> * `Roll No.: ...`
+> * `Registration No.: ...`
+> * `Course: ...`
+> * `Year: 2023`
+> * `Semester: 5`
+> * A table with columns: `Subject Code | Subject Name | Marks | Max Marks`
+> * A line `Total: <number>`
+> * A line `Result: PASS/FAIL`
+>
+> The function should return a dict containing:
+>
+> * `certificate_fields` (matching my `CertificateField` Pydantic model)
+> * `subjects` (list of dicts for `SubjectMark`)
+> * `printed_total` (int or None)
+> * `printed_result` (string or None)
+>
+> Use Python regex and string processing. Assume text is in plain text with line breaks. Add comments explaining your parsing logic.
+
+---
+
+### 6.5. Prompt for Admin stats endpoint
+
+> File: `backend/app/routes/admin.py`
+>
+> Create a router with a `GET /admin/stats` endpoint that returns:
+>
+> * `total_verifications`
+> * `count_verified`
+> * `count_invalid`
+> * `count_suspicious`
+> * Top 5 institutions by number of verification failures (`INVALID` + `SUSPICIOUS`).
+>
+> Use `VerificationLog` and `Institution` models. Return a clean JSON structure ready for a dashboard.
+
+---
+
+### 6.6. Prompt for frontend Verifier page
+
+> File: `frontend/src/pages/VerifierPage.jsx`
+>
+> Generate a polished React component for the verifier workflow:
+>
+> * File upload input for PDF/image
+> * “Verify” button
+> * Show loading spinner while waiting
+> * On success, display:
+>
+>   * Badge with status (VERIFIED, NOT_FOUND, SUSPICIOUS, INVALID) with different colors
+>   * List of reasons
+>   * Optional mismatched fields, if `diff` is non-empty
+>
+> Use axios to call `POST /api/verify/file`. Use basic inline CSS or minimal CSS classes; no UI library.
+
+---
+
+### 6.7. Prompt for Institution upload page
+
+> File: `frontend/src/pages/InstitutionUploadPage.jsx`
+>
+> Build a simple React UI:
+>
+> * File picker for CSV
+> * “Upload records” button
+> * Show number of rows imported / skipped based on backend response.
+>
+> Use axios to call `POST /api/institution/upload-records`.
+
+---
+
+## 7. Hackathon MVP checklist (what you actually need to finish)
+
+If you do just this, you’ll have a very strong demo:
+
+### Day 1
+
+* [ ] Backend skeleton (FastAPI, DB, models).
+* [ ] Seed DB with:
+
+  * 2–3 institutions.
+  * 3–5 students + certificates (insert manually or via `upload-records`).
+* [ ] Implement `/verify/file`:
+
+  * OCR with simple regex parsing for one certificate template.
+  * Verification engine with 2–3 rules.
+* [ ] Frontend verifier page:
+
+  * Upload + see result.
+
+### Day 2
+
+* [ ] Institution CSV upload.
+* [ ] Add hashing to new certificates + hash verification.
+* [ ] Admin stats endpoint + super simple dashboard.
+* [ ] A single “legacy” certificate record with no hash & still verifiable.
+* [ ] A “tampered” PDF where you change marks → show `SUSPICIOUS/INVALID`.
+
+In the pitch, emphasise:
+
+* **OCR + rule-based anomaly detection** (Phase 1 AI).
+* **Hash registry** as **blockchain-ready** trust anchor.
+* **Legacy vs new** path and migration story.
+
+---
+
+If you want, next step I can help you:
+
+* Turn this into a **step-by-step task list** in order of implementation, or
+* Generate more concrete code for any one part (e.g., all models, or full `/institution/upload-records` route).

@@ -20,7 +20,6 @@ public class ValidateAge {
 			e.printStackTrace();
 		}
 		
-		
 	}
 
 }

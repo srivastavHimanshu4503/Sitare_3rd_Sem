@@ -27,13 +27,6 @@ public class FileHandler {
 	
 	public boolean deleteFile() {
 		if (f.exists()) {
-//			try {
-//				f.delete();
-//				return true;
-//			} catch (Exception e) {
-//				System.out.println("Some exception occurred.");
-//				System.out.println(e);
-//			}
 			return f.delete();
 		}
 		return false;
